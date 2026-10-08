@@ -162,4 +162,12 @@ http
       `${bold(green('● companion'))} ${cyan(`:${port}`)} → ${bold(wikiDir)}\n` +
         `  inbox: ${inboxDir}   model: ${model ? cyan(model) : yellow('none')}`
     )
-  );
+  )
+  .on('error', (e) => {
+    if (e.code === 'EADDRINUSE') {
+      console.error(`${red('✗ port')} ${port} ${red('is already in use — another companion is running')}\n` +
+        `  ${dim('stop it with: pkill -f companion.mjs')}`);
+      process.exit(1);
+    }
+    throw e;
+  });
