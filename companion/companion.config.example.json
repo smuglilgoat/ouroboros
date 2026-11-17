@@ -4,5 +4,6 @@
   "port": 7781,
   "branch": "main",
   "rulesFile": "AGENTS.md",
-  "inboxDir": "inbox"
+  "inboxDir": "inbox",
+  "headless": false
 }

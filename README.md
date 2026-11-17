@@ -11,13 +11,23 @@ select `extension/`. Open the popup → Settings: fill repo (`owner/repo`), PAT
 (fine-grained, Contents read/write on that repo only), optional branch. Then:
 popup button, or right-click → "Send to wiki".
 
-**Companion** — runs the `opencode` ingest + git commit/push from a local wiki
-clone:
+**Companion** — runs the ingest + git commit/push from a local wiki clone, with
+the embedded opencode SDK and a live OpenTUI dashboard:
 
 ```sh
-cp companion/companion.config.example.json companion/companion.config.json
+cd companion
+bun install
+cp companion.config.example.json companion.config.json
 # edit: wikiDir (local clone), model (e.g. "google/gemini-2.5-pro"), port, branch
-node companion/companion.mjs
+bun run start                 # dashboard (Bun 1.3.14+)
+node companion.mjs --headless # plain log; same HTTP server, for tests/pipes
 ```
 
-**Tests** — `node test/parse.test.mjs && node test/companion.test.mjs`
+`companion/package.json` adds two dependencies: `@opencode/sdk` (pinned to the
+installed `opencode` CLI version) and `@opentui/core` (dashboard). Configure
+`companion.config.json` as before; `model` is pinned per session, and the wiki
+clone's permission prompts are auto-approved.
+
+**Tests** — `node test/parse.test.mjs && node test/companion.test.mjs`, plus
+`node test/companion-sdk.test.mjs` for the live SDK path (skipped without a
+configured model).

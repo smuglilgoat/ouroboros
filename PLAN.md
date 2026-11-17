@@ -11,17 +11,17 @@ following the wiki's own rules file.
                                              |            |
                                    companion offline   git pull
                                              |            |
-                                             v            run: opencode run --model $MODEL "ingest ..."
+                                             v            embedded @opencode/sdk session
                                   GitHub REST API         write inbox/*.md
                                   (PAT, raw transcript    git add/commit/push
-                                   to inbox/, fallback)
+                                   to inbox/, fallback)   OpenTUI live dashboard
 ```
 
 Three components:
 
 1. **Chrome extension (MV3, plain JS, no build step)** — capture + push.
-2. **Local companion (`companion.mjs`, ~150 lines, Node stdlib only)** — runs
-   `opencode`, does the git commit/push from a local wiki clone.
+2. **Local companion (`companion.mjs`)** — in-process `@opencode/sdk` host plus
+   git commit/push from a local wiki clone, with an OpenTUI dashboard.
 3. **Wiki repo conventions** — `inbox/` for raw captures, `AGENTS.md` holds the
    agent wiki rules (opencode reads `AGENTS.md` automatically from repo root).
 
@@ -51,20 +51,33 @@ Three components:
 
 ## Component 2: Local companion (`companion.mjs`)
 
-- Node stdlib only (`http`, `child_process`). Single file.
+- Node stdlib HTTP server + embedded `@opencode/sdk` host (`companion/package.json`,
+  SDK pinned to the installed CLI version). One host for the process lifetime,
+  project selected per session with `location: { directory: wikiDir }`.
 - `companion.config.json`: `{ "wikiDir": "~/wiki", "model": "provider/model", "port": 7781, "branch": "main" }`
-- `POST /ingest` flow:
+- `POST /ingest` flow (jobs run sequentially through a promise chain, so two
+  captures never race on git):
   1. `git pull --ff-only` in the wiki clone (or first-run `git clone`).
   2. Write `inbox/<date>-<slug>.md` with YAML frontmatter: `source`, `url`,
-     `captured`, `status: unprocessed`, plus the raw transcript body.
-  3. Run `opencode run --model $MODEL "<ingest instruction>"` with cwd = wiki
-     dir. Instruction: "Inbox file X contains a new capture. Read AGENTS.md and
-     ingest it into the wiki per the rules: create/update notes, link
-     appropriately, then mark the inbox file `status: processed`."
-     (opencode loads `AGENTS.md` as project context automatically.)
-  4. `git add -A && git commit -m "ingest: <title>" && git push`.
-  5. Respond `{ok, summary}` (opencode's stdout tail) so the popup can show it.
-- Runs via `node companion.mjs` — user starts it when they want ingestion.
+     `captured`, `status: unprocessed`, plus the raw transcript body; commit.
+  3. Collect unprocessed inbox files and run one SDK session:
+     `sessions.create({ location, model })` then
+     `sessions.prompt({ sessionID, text })`. Instruction: "Read `AGENTS.md` and
+     ingest each capture per the rules: create/update notes, link appropriately,
+     then mark the inbox file `status: processed`." Permission asks are
+     auto-approved once (the old `--auto` behavior), while explicit deny rules
+     from the user's opencode config still apply; child sessions spawned by
+     subagents are awaited before the job is considered done.
+  4. `git add -A && git commit -m "ingest: <n> capture(s)" && git push`
+     (side branches are committed, then merged to main as before).
+  5. Respond `{ok, file, ingest}` where `ingest` is the session outcome
+     (`done (n file(s))` / `failed — …`); the assistant's final message tail is
+     logged as the summary line.
+- Run with `bun companion.mjs` (OpenTUI live dashboard: queue, current capture,
+  scrolling event log with tool steps, last push). `--headless` (or
+  `"headless": true` in the config) or a non-TTY stdout keeps the original plain
+  `console.log` output; the HTTP API is the same.
+- SDK host startup failure is fatal (no CLI fallback).
 
 ## Component 3: Wiki repo conventions
 
@@ -87,11 +100,13 @@ ouroboros/
     capture.js            (content script logic, injected programmatically)
   companion/
     companion.mjs
+    package.json           (@opencode/sdk, @opentui/core pinned)
     companion.config.json (gitignored — local paths)
     companion.config.example.json
   test/
     parse.test.mjs        (json3/xml transcript parser self-check)
     companion.test.mjs    (start companion, POST fake ingest against a temp git repo, assert file + commit)
+    companion-sdk.test.mjs (live SDK ingest; skipped without a configured model)
 ```
 
 ## Build order
@@ -111,6 +126,14 @@ ouroboros/
 - **PAT scope**: fine-grained PAT needs Contents read/write on the wiki repo
   only. Stored in `chrome.storage.local` (extension-local, not synced).
 - **Companion trust**: localhost server with no auth — fine for a personal
-  machine; don't expose the port.
-- **opencode non-interactive mode**: `opencode run [message..]` per official
-  docs (opencode.ai/docs/cli); `--model provider/model` flag selects the model.
+  machine; don't expose the port. `/ingest` requires a loopback `Host` and
+  `content-type: application/json`, so a web page cannot post without a CORS
+  preflight and DNS rebinding is refused.
+  Permission asks are auto-approved once inside the wiki clone (the old `--auto`
+  behavior); explicit denies in the user's opencode config still apply.
+- **Blocking POST**: the response now waits for the model run; the extension's
+  fetch has no timeout, so slow runs look like a long spinner (the capture is
+  saved server-side either way).
+- **SDK pin**: `@opencode/sdk` 2.3.0 matches the local CLI; bump both together.
+- **Dashboard runtime**: OpenTUI needs Bun 1.3.14+ on a TTY; without either, the
+  companion falls back to the plain log and the HTTP contract is unchanged.

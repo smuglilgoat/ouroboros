@@ -1,0 +1,12 @@
+{
+  "name": "companion",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "bun companion.mjs"
+  },
+  "dependencies": {
+    "@opencode/sdk": "2.3.0",
+    "@opentui/core": "0.9.2"
+  }
+}
