@@ -70,9 +70,12 @@ Three components:
      subagents are awaited before the job is considered done.
   4. `git add -A && git commit -m "ingest: <n> capture(s)" && git push`
      (side branches are committed, then merged to main as before).
-  5. Respond `{ok, file, ingest}` where `ingest` is the session outcome
-     (`done (n file(s))` / `failed — …`); the assistant's final message tail is
-     logged as the summary line.
+  5. Respond `{ok, file, ingest}` right after step 2's commit; `ingest` is an ack
+     (`queued (n file(s))`, or `skipped — no model configured`), not the run's
+     outcome: the extension holds this fetch inside an MV3 service worker, which
+     Chrome kills after ~5 minutes. Steps 3–4 keep running behind the response,
+     and the outcome plus the assistant's final message tail go to the dashboard
+     / headless log and the wiki's git history.
 - Run with `bun companion.mjs` (OpenTUI live dashboard: queue, current capture,
   scrolling event log with tool steps, last push). `--headless` (or
   `"headless": true` in the config) or a non-TTY stdout keeps the original plain
@@ -131,9 +134,11 @@ ouroboros/
   preflight and DNS rebinding is refused.
   Permission asks are auto-approved once inside the wiki clone (the old `--auto`
   behavior); explicit denies in the user's opencode config still apply.
-- **Blocking POST**: the response now waits for the model run; the extension's
-  fetch has no timeout, so slow runs look like a long spinner (the capture is
-  saved server-side either way).
+- **Long runs**: the POST returns as soon as the capture is written and
+  committed, and the model run continues behind it, so a multi-minute ingest no
+  longer hits the MV3 service worker cap (Chrome kills an extension worker ~5
+  minutes into an event). The outcome is not in the response: watch the
+  dashboard, the headless log, or the wiki's git history.
 - **SDK pin**: `@opencode/sdk` 2.3.0 matches the local CLI; bump both together.
 - **Dashboard runtime**: OpenTUI needs Bun 1.3.14+ on a TTY; without either, the
   companion falls back to the plain log and the HTTP contract is unchanged.

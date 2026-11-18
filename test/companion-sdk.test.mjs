@@ -42,6 +42,11 @@ await new Promise((res) => {
   setTimeout(res, 30000);
 });
 
+let tail = '';
+child.stdout.on('data', (d) => {
+  tail = (tail + d.toString()).slice(-4000);
+});
+
 try {
   const body = JSON.stringify({
     source: 'page',
@@ -50,20 +55,37 @@ try {
     transcript: 'A kiwi is a berry.',
     capturedAt: '2026-11-17T00:00:00Z',
   });
+  const t0 = Date.now();
   const res = await fetch(`http://127.0.0.1:${port}/ingest`, {
     method: 'POST',
     body,
     headers: { 'content-type': 'application/json' },
-    signal: AbortSignal.timeout(300000),
+    signal: AbortSignal.timeout(15000),
   });
+  const elapsed = Date.now() - t0;
   const json = await res.json();
   assert.equal(json.ok, true, JSON.stringify(json));
-  assert.match(json.ingest, /^done/, JSON.stringify(json));
+  // The POST is only an ack: the model run must not hold the response open.
+  assert.equal(json.ingest, 'queued (1 file(s))', JSON.stringify(json));
+  assert.ok(elapsed < 3000, `ack took ${elapsed}ms — the POST must not wait for the ingest`);
 
+  // The run continues after the ack, so poll the repo for its end state:
+  // frontmatter flipped to processed and that change committed at HEAD
+  // (direct commit or the subagent's branch merged to main).
   const file = path.join(tmp, 'inbox', json.file);
-  assert.match(fs.readFileSync(file, 'utf8'), /status: processed/, 'capture marked processed');
-  assert.match(run('git', ['log', '--oneline']), /ingest: 1 capture\(s\)/, 'ingest commit made');
-  console.log('companion-sdk.test.mjs ✓');
+  const processed = () => fs.existsSync(file) && /status: processed/.test(fs.readFileSync(file, 'utf8'));
+  const committed = () => {
+    try {
+      return processed() && /status: processed/.test(run('git', ['show', `HEAD:inbox/${json.file}`]));
+    } catch {
+      return false;
+    }
+  };
+  const deadline = Date.now() + 600_000;
+  while (Date.now() < deadline && child.exitCode === null && !committed()) await new Promise((r) => setTimeout(r, 1000));
+  assert.ok(processed(), `capture not marked processed\n${tail}`);
+  assert.ok(committed(), `processed capture not committed at HEAD\n${tail}`);
+  console.log(`companion-sdk.test.mjs ✓ (ack ${elapsed}ms, processed after ${Date.now() - t0}ms)`);
 } finally {
   child.kill();
 }

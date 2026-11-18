@@ -28,6 +28,12 @@ installed `opencode` CLI version) and `@opentui/core` (dashboard). Configure
 `companion.config.json` as before; `model` is pinned per session, and the wiki
 clone's permission prompts are auto-approved.
 
+`POST /ingest` is only an ack: it returns once the capture is written and
+committed (`ingest: "queued (N file(s))"`, or `skipped — no model configured`).
+The model run continues behind it — the extension's fetch lives in an MV3
+service worker, which Chrome kills after ~5 minutes — so the outcome and the
+run's summary show up in the dashboard / headless log, not in the response.
+
 **Tests** — `node test/parse.test.mjs && node test/companion.test.mjs`, plus
 `node test/companion-sdk.test.mjs` for the live SDK path (skipped without a
 configured model).

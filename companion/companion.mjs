@@ -312,7 +312,7 @@ async function ingest(files, extraInstructions = '') {
 // Serialize whole jobs: two captures in a row must not race on git.
 let chain = Promise.resolve();
 
-async function handle(item) {
+async function handle(item, ack) {
   log(`${cyan('↣ capture')} ${bold(item.title.slice(0, 70))}${item.title.length > 70 ? dim('…') : ''}`);
   try {
     git('pull', '--ff-only', 'origin', branch);
@@ -331,16 +331,21 @@ async function handle(item) {
     .filter((f) => f.endsWith('.md'))
     .filter((f) => /status:\s*unprocessed/.test(fs.readFileSync(path.join(inbox, f), 'utf8')));
   ui?.queue(pending);
-  let ingestResult;
+  // The extension awaits this POST inside an MV3 service worker, which Chrome
+  // force-terminates after ~5 minutes: ack the capture before the model run.
+  if (!model || !pending.length) {
+    ui?.queue([]);
+    ack({ ok: true, file: name, ingest: 'skipped — no model configured' });
+    return;
+  }
+  ack({ ok: true, file: name, ingest: `queued (${pending.length} file(s))` });
   try {
-    ingestResult = model && pending.length ? await ingest(pending, item.extraInstructions || '') : 'skipped — no model configured';
+    await ingest(pending, item.extraInstructions || '');
   } catch (e) {
     log(`${red('✗ ingest failed')} ${e.message}`);
-    ingestResult = `failed — ${e.message}`;
   } finally {
     ui?.queue([]);
   }
-  return { ok: true, file: name, ingest: ingestResult };
 }
 
 http
@@ -370,15 +375,19 @@ http
           res.end(JSON.stringify({ ok: false, error: e.message }));
           return;
         }
-        const job = chain.then(() => handle(item));
+        // Sent after the capture commit, before the model run; the run reports to the dashboard/log.
+        const ack = (result) => {
+          if (res.writableEnded) return;
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify(result));
+        };
+        const job = chain.then(() => handle(item, ack));
         chain = job.catch(() => {});
         job.then(
-          (result) => {
-            res.writeHead(200, { 'content-type': 'application/json' });
-            res.end(JSON.stringify(result));
-          },
+          () => {},
           (e) => {
             log(`${red('✗ capture failed')} ${e.message}`);
+            if (res.writableEnded) return;
             res.writeHead(500, { 'content-type': 'application/json' });
             res.end(JSON.stringify({ ok: false, error: e.message }));
           }

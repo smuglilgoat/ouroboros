@@ -39,6 +39,7 @@ const body = JSON.stringify({
 const res = await fetch(`http://127.0.0.1:${port}/ingest`, { method: 'POST', body, headers: { 'content-type': 'application/json' } });
 const json = await res.json();
 assert.equal(json.ok, true, JSON.stringify(json));
+assert.equal(json.ingest, 'skipped — no model configured', JSON.stringify(json));
 
 const file = path.join(tmp, 'inbox', json.file);
 assert.ok(fs.existsSync(file), 'inbox file written');
