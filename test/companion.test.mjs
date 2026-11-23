@@ -47,7 +47,13 @@ const md = fs.readFileSync(file, 'utf8');
 assert.match(md, /status: unprocessed/);
 assert.match(md, /title: "Test \\"Video\\" Title"/);
 
-const log = run('git', ['log', '--oneline']);
+// The capture commit lands behind the ack on the chain: poll briefly for it.
+const deadline = Date.now() + 10_000;
+let log = '';
+while (Date.now() < deadline && !/capture: Test Video Title/.test(log)) {
+  await new Promise((r) => setTimeout(r, 250));
+  log = run('git', ['log', '--oneline']);
+}
 assert.match(log, /capture: Test Video Title/, 'commit made');
 console.log('companion.test.mjs ✓');
 } finally {

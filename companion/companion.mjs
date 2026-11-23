@@ -124,6 +124,8 @@ if (!HEADLESS) {
 // --- git ---------------------------------------------------------------
 // execFileSync (no shell) so titles/messages can't inject commands.
 const git = (...a) => execFileSync('git', a, { cwd: wikiDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+// Network ops can block on a dead remote: bound them so the queue can't wedge.
+const gitNet = (...a) => execFileSync('git', a, { cwd: wikiDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 120_000 });
 
 const slugify = (t) =>
   t.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'capture';
@@ -133,14 +135,14 @@ const mdFor = (item) =>
   `captured: ${item.capturedAt || new Date().toISOString()}\nstatus: unprocessed\n---\n\n${item.transcript}\n`;
 
 function commitPush(message) {
-  try { git('add', '-A'); } catch {}
+  try { git('add', '-A'); } catch (e) { log(`${red('✗ git add failed')} ${(e.stderr || e.message).split('\n')[0]}`); }
   try {
     git('commit', '-m', message);
   } catch {
     // "nothing to commit" is the normal no-op case; real failures surface at push.
   }
   try {
-    git('push');
+    gitNet('push');
     log(`${green('✓ pushed')} ${dim(message)}`);
     return true;
   } catch (e) {
@@ -209,12 +211,14 @@ if (model) {
         // job ends only once its root and every spawned child have finished.
         const parentJob = ev.type === 'session.created' && ev.data.parentID && jobs.get(ev.data.parentID);
         if (parentJob) {
+          parentJob.touch();
           jobs.set(ev.data.sessionID, parentJob);
           parentJob.pending.add(ev.data.sessionID);
           log(dim(`  child session ${ev.data.sessionID.slice(-6)}`));
           continue;
         }
         const job = sid && jobs.get(sid);
+        job?.touch();
         // --auto equivalent: approve each ask once, never override a deny.
         if (ev.type === 'permission.asked' && sid) {
           await opencode.permission.reply({ sessionID: sid, requestID: ev.data.id, decision: 'once' });
@@ -280,7 +284,11 @@ async function ingest(files, extraInstructions = '') {
     job.done({ type: 'session.execution.failed', data: { sessionID: session.id, error: { message } } });
   };
   // Belt for a stream/child that never reports back: refuse to wedge the queue.
-  const timer = setTimeout(() => job.fail('timed out after 15 minutes'), 15 * 60_000);
+  // Idle events reset the stall timer; the cap only catches a run that trickles forever.
+  const cap = setTimeout(() => job.fail('timed out after 60 minutes'), 60 * 60_000);
+  const stall = () => job.fail('stalled — no SDK events for 5 minutes');
+  job.idle = setTimeout(stall, 5 * 60_000);
+  job.touch = () => { clearTimeout(job.idle); job.idle = setTimeout(stall, 5 * 60_000); };
   jobs.set(session.id, job);
   try {
     const prompted = opencode.sessions.prompt({ sessionID: session.id, text: prompt }).catch((e) => job.fail(`prompt failed: ${e.message}`));
@@ -304,7 +312,8 @@ async function ingest(files, extraInstructions = '') {
     }
     return ok ? `done (${files.length} file(s))` : `failed — ${outcome.data?.error?.message || outcome.type}`;
   } finally {
-    clearTimeout(timer);
+    clearTimeout(job.idle);
+    clearTimeout(cap);
     for (const [id, entry] of jobs) if (entry === job) jobs.delete(id);
   }
 }
@@ -312,33 +321,28 @@ async function ingest(files, extraInstructions = '') {
 // Serialize whole jobs: two captures in a row must not race on git.
 let chain = Promise.resolve();
 
-async function handle(item, ack) {
-  log(`${cyan('↣ capture')} ${bold(item.title.slice(0, 70))}${item.title.length > 70 ? dim('…') : ''}`);
+// Also pick up any raw captures the extension committed via the GitHub fallback.
+function scanUnprocessed() {
+  return fs
+    .readdirSync(inbox)
+    .filter((f) => f.endsWith('.md'))
+    .filter((f) => /status:\s*unprocessed/.test(fs.readFileSync(path.join(inbox, f), 'utf8')));
+}
+
+async function processCapture(item) {
   try {
-    git('pull', '--ff-only', 'origin', branch);
+    gitNet('pull', '--ff-only', 'origin', branch);
     log(`${green('✓ pulled')} ${dim(`origin/${branch}`)}`);
   } catch (e) {
     log(`${yellow('! pull skipped')} ${(e.stderr || e.message).split('\n')[0]}`);
   }
-  fs.mkdirSync(inbox, { recursive: true });
-  const name = `${new Date().toISOString().slice(0, 10)}-${slugify(item.title)}.md`;
-  fs.writeFileSync(path.join(inbox, name), mdFor(item));
-  log(`${green('✓ saved')} ${dim(path.join(inboxDir, name))}`);
   commitPush(`capture: ${item.title.replace(/"/g, '')}`);
-  // Also pick up any raw captures the extension committed via the GitHub fallback.
-  const pending = fs
-    .readdirSync(inbox)
-    .filter((f) => f.endsWith('.md'))
-    .filter((f) => /status:\s*unprocessed/.test(fs.readFileSync(path.join(inbox, f), 'utf8')));
+  const pending = scanUnprocessed();
   ui?.queue(pending);
-  // The extension awaits this POST inside an MV3 service worker, which Chrome
-  // force-terminates after ~5 minutes: ack the capture before the model run.
   if (!model || !pending.length) {
     ui?.queue([]);
-    ack({ ok: true, file: name, ingest: 'skipped — no model configured' });
     return;
   }
-  ack({ ok: true, file: name, ingest: `queued (${pending.length} file(s))` });
   try {
     await ingest(pending, item.extraInstructions || '');
   } catch (e) {
@@ -375,23 +379,42 @@ http
           res.end(JSON.stringify({ ok: false, error: e.message }));
           return;
         }
-        // Sent after the capture commit, before the model run; the run reports to the dashboard/log.
+        // Sent once the capture file is written, before any git or model work.
         const ack = (result) => {
           if (res.writableEnded) return;
           res.writeHead(200, { 'content-type': 'application/json' });
           res.end(JSON.stringify(result));
         };
-        const job = chain.then(() => handle(item, ack));
-        chain = job.catch(() => {});
-        job.then(
-          () => {},
-          (e) => {
-            log(`${red('✗ capture failed')} ${e.message}`);
-            if (res.writableEnded) return;
+        // The extension awaits this POST inside an MV3 service worker, which Chrome
+        // force-terminates after ~5 minutes: write the file and ack before git runs.
+        try {
+          fs.mkdirSync(inbox, { recursive: true });
+          // shortcut: the write precedes the pull, so a same-named capture already on
+          // the remote (GitHub-fallback write during a companion outage, same
+          // title+day) makes pull/push fail until one manual pull; revisit if
+          // fallback duplicates become common.
+          const name = `${new Date().toISOString().slice(0, 10)}-${slugify(item.title)}.md`;
+          fs.writeFileSync(path.join(inbox, name), mdFor(item));
+          log(`${cyan('↣ capture')} ${bold(item.title.slice(0, 70))}${item.title.length > 70 ? dim('…') : ''}`);
+          log(`${green('✓ saved')} ${dim(path.join(inboxDir, name))}`);
+          const localPending = scanUnprocessed();
+          ui?.queue(localPending);
+          ack({
+            ok: true,
+            file: name,
+            ingest: model ? `queued (${localPending.length} file(s))` : 'skipped — no model configured',
+          });
+        } catch (e) {
+          log(`${red('✗ capture failed')} ${e.message}`);
+          if (!res.writableEnded) {
             res.writeHead(500, { 'content-type': 'application/json' });
             res.end(JSON.stringify({ ok: false, error: e.message }));
           }
-        );
+          return;
+        }
+        const job = chain.then(() => processCapture(item));
+        chain = job.catch(() => {});
+        job.catch((e) => log(`${red('✗ capture failed')} ${e.message}`));
       });
     } else {
       res.writeHead(404);

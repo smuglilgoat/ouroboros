@@ -55,11 +55,18 @@ Three components:
   SDK pinned to the installed CLI version). One host for the process lifetime,
   project selected per session with `location: { directory: wikiDir }`.
 - `companion.config.json`: `{ "wikiDir": "~/wiki", "model": "provider/model", "port": 7781, "branch": "main" }`
-- `POST /ingest` flow (jobs run sequentially through a promise chain, so two
-  captures never race on git):
-  1. `git pull --ff-only` in the wiki clone (or first-run `git clone`).
-  2. Write `inbox/<date>-<slug>.md` with YAML frontmatter: `source`, `url`,
-     `captured`, `status: unprocessed`, plus the raw transcript body; commit.
+- `POST /ingest` flow (the response is sent as soon as the capture file is
+  written; the rest runs behind it on a promise chain, so two captures never
+  race on git):
+  1. Write `inbox/<date>-<slug>.md` with YAML frontmatter: `source`, `url`,
+     `captured`, `status: unprocessed`, plus the raw transcript body; respond
+     `{ok, file, ingest}` (`queued (n file(s))`, or
+     `skipped — no model configured`) right after the write, before any git
+     call. The extension holds this fetch inside an MV3 service worker, which
+     Chrome kills after ~5 minutes.
+  2. `git pull --ff-only` in the wiki clone, then commit the capture and push.
+     Pull and push are bounded at 2 minutes so a dead remote cannot wedge the
+     chain.
   3. Collect unprocessed inbox files and run one SDK session:
      `sessions.create({ location, model })` then
      `sessions.prompt({ sessionID, text })`. Instruction: "Read `AGENTS.md` and
@@ -70,12 +77,10 @@ Three components:
      subagents are awaited before the job is considered done.
   4. `git add -A && git commit -m "ingest: <n> capture(s)" && git push`
      (side branches are committed, then merged to main as before).
-  5. Respond `{ok, file, ingest}` right after step 2's commit; `ingest` is an ack
-     (`queued (n file(s))`, or `skipped — no model configured`), not the run's
-     outcome: the extension holds this fetch inside an MV3 service worker, which
-     Chrome kills after ~5 minutes. Steps 3–4 keep running behind the response,
-     and the outcome plus the assistant's final message tail go to the dashboard
-     / headless log and the wiki's git history.
+  5. The ingest belt is 5 minutes without SDK events (stalled) plus a 60-minute
+     hard cap, so a wedged child cannot hold the queue forever. The outcome and
+     the assistant's final message tail go to the dashboard / headless log and
+     the wiki's git history.
 - Run with `bun companion.mjs` (OpenTUI live dashboard: queue, current capture,
   scrolling event log with tool steps, last push). `--headless` (or
   `"headless": true` in the config) or a non-TTY stdout keeps the original plain
@@ -134,11 +139,13 @@ ouroboros/
   preflight and DNS rebinding is refused.
   Permission asks are auto-approved once inside the wiki clone (the old `--auto`
   behavior); explicit denies in the user's opencode config still apply.
-- **Long runs**: the POST returns as soon as the capture is written and
-  committed, and the model run continues behind it, so a multi-minute ingest no
-  longer hits the MV3 service worker cap (Chrome kills an extension worker ~5
-  minutes into an event). The outcome is not in the response: watch the
-  dashboard, the headless log, or the wiki's git history.
+- **Long runs**: the POST returns as soon as the capture is written, and
+  pull/commit/push plus the model run continue behind it, so a multi-minute
+  ingest no longer hits the MV3 service worker cap (Chrome kills an extension
+  worker ~5 minutes into an event). Pull and push are bounded at two minutes;
+  the ingest run is killed after 5 minutes without SDK events or 60 minutes
+  total. The outcome is not in the response: watch the dashboard, the headless
+  log, or the wiki's git history.
 - **SDK pin**: `@opencode/sdk` 2.3.0 matches the local CLI; bump both together.
 - **Dashboard runtime**: OpenTUI needs Bun 1.3.14+ on a TTY; without either, the
   companion falls back to the plain log and the HTTP contract is unchanged.
