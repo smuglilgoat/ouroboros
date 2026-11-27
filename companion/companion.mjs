@@ -342,6 +342,7 @@ const isUnprocessed = (f) => {
 
 // Also pick up any raw captures the extension committed via the GitHub fallback.
 function scanUnprocessed() {
+  if (!fs.existsSync(inbox)) return []; // a fresh clone has no inbox until the first capture
   return fs.readdirSync(inbox).filter((f) => f.endsWith('.md')).filter(isUnprocessed);
 }
 
