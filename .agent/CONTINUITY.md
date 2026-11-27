@@ -9,6 +9,9 @@
 - [USER] 2026-09-15 — opencode edits the local wiki clone directly; companion commits/pushes.
 - [USER] 2026-09-15 — Companion: single Node script, stdlib only (default port 7781). CLI logging added [CODE] 2026-09-15: timestamps, ok/warn/err levels, ANSI colors when TTY, clean output to log files (b757a05).
 - [TOOL] 2026-09-15 — Verified: `opencode run [message..]` is the non-interactive mode, `--model provider/model` supported (opencode.ai/docs/cli).
+- [CODE] 2026-11-27 — Ingest sessions run as `Builder` (`agent` config field, default `Builder`), not the user's default Planner, which announces handoffs instead of editing.
+- [CODE] 2026-11-27 — Ingest success is judged by the deliverable: a run whose captures are still `status: unprocessed` reports failed; the post-run commit/merge still runs so partial work lands.
+- [CODE] 2026-11-27 — The companion scans the inbox at boot (chained after `listen`) and ingests leftovers, so a failed run self-heals on restart.
 
 ## [MILESTONE]
 - [CODE] 2026-09-15 — PLAN.md written (branch `agent/wiki-ingest-plan`); empty repo scaffolded.
@@ -24,3 +27,4 @@
 - [CODE] 2026-09-15 — Unit/integration tests pass.
 - [CODE] 2026-09-15 — First real ingest completed end-to-end (manual rerun after path fix): Positions revue article → 4 entities, 5 concepts, 1 source page; merged to main in The Aerie and pushed. Companion HTTP loop itself still UNCONFIRMED live (next real capture via extension will exercise it).
 - [CODE] 2026-09-15 — The Aerie's AGENTS.md: raw/ is user-owned/immutable; captures stage in inbox/ (tool-owned); opencode creates a feature branch per ingest rather than committing to main directly — merge to main afterwards is a separate step.
+- [CODE] 2026-11-27 — Fixed the silent ingest no-op (Planner announced a handoff, no child session, capture stayed unprocessed but the run logged success). Verified with the two local tests and the live SDK test (capture processed and committed at HEAD); the guard's negative path is verified by inspection only.
