@@ -26,7 +26,11 @@ node companion.mjs --headless # plain log; same HTTP server, for tests/pipes
 `companion/package.json` adds two dependencies: `@opencode/sdk` (pinned to the
 installed `opencode` CLI version) and `@opentui/core` (dashboard). Configure
 `companion.config.json` as before; `model` is pinned per session, and the wiki
-clone's permission prompts are auto-approved.
+clone's permission prompts are auto-approved. `agent` (default `"Builder"`)
+names the agent the ingest session runs as: it must be allowed to edit files,
+because a planning agent will announce a handoff instead of ingesting. A run
+whose captures are still `status: unprocessed` is reported as failed rather
+than done, and a companion restart re-scans the inbox and retries leftovers.
 
 `POST /ingest` is only an ack: it returns once the capture is written
 (`ingest: "queued (N file(s))"`, or `skipped — no model configured`). The pull,

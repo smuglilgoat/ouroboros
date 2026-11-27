@@ -17,7 +17,7 @@ const cfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
 const cfgTrimmed = Object.fromEntries(
   Object.entries(cfg).map(([k, v]) => [k, typeof v === 'string' ? v.trim() : v])
 );
-const { wikiDir, model = '', port = 7781, branch = 'main', rulesFile = 'AGENTS.md', inboxDir = 'inbox' } = cfgTrimmed;
+const { wikiDir, model = '', agent = 'Builder', port = 7781, branch = 'main', rulesFile = 'AGENTS.md', inboxDir = 'inbox' } = cfgTrimmed;
 if (!wikiDir || !fs.existsSync(path.join(wikiDir, '.git'))) {
   console.error(`\x1b[31m✗ wikiDir must point at a git clone of your wiki\x1b[0m — got: ${JSON.stringify(wikiDir)}`);
   process.exit(1);
@@ -264,12 +264,15 @@ async function ingest(files, extraInstructions = '') {
     `Read ${rulesFile} and ingest each capture into the wiki per those rules: ` +
     `create/update the appropriate notes with proper links, update index.md and log.md ` +
     `as the rules require, then set each capture file's frontmatter to "status: processed" ` +
-    `(inbox files only — never touch anything under raw/).${extra}`;
+    `(inbox files only — never touch anything under raw/).\n\n` +
+    `You are the ingest worker in a headless pipeline: never end your turn by announcing a handoff — ` +
+    `if you delegate, call the subagent tool yourself, and the turn is not done until each capture says "status: processed".${extra}`;
   // The host picks the project from this Location, so no cwd juggling is needed.
   const session = await opencode.sessions.create({
     title: `ingest ${files.length} capture(s)`,
     location: { directory: wikiDir },
     model: modelRef,
+    agent,
   });
   let resolveDone;
   const done = new Promise((r) => (resolveDone = r));
@@ -299,6 +302,10 @@ async function ingest(files, extraInstructions = '') {
     const ok = outcome.type === 'session.execution.succeeded';
     log(ok ? green('✓ opencode finished') : red(`✗ opencode ${outcome.type.split('.').pop()}: ${outcome.data?.error?.message || ''}`));
     if (text) log(dim(`  summary: ${text.split('\n').filter(Boolean).at(-1).slice(0, 220)}`));
+    // The session outcome is not the deliverable: a run can "succeed" while
+    // ending on an announced handoff and leaving the captures untouched.
+    const unprocessed = ok ? files.filter(isUnprocessed).length : 0;
+    if (unprocessed) log(red(`✗ ingest incomplete: ${unprocessed} capture(s) still unprocessed`));
     try {
       const current = git('branch', '--show-current').trim();
       // A subagent may leave work on its own branch: commit it before the
@@ -310,7 +317,11 @@ async function ingest(files, extraInstructions = '') {
     } catch (e) {
       log(`${red('✗ post-ingest git failed')} ${(e.stderr || e.message).split('\n')[0]}`);
     }
-    return ok ? `done (${files.length} file(s))` : `failed — ${outcome.data?.error?.message || outcome.type}`;
+    return !ok
+      ? `failed — ${outcome.data?.error?.message || outcome.type}`
+      : unprocessed
+        ? `failed — ${unprocessed} capture(s) still unprocessed`
+        : `done (${files.length} file(s))`;
   } finally {
     clearTimeout(job.idle);
     clearTimeout(cap);
@@ -321,12 +332,34 @@ async function ingest(files, extraInstructions = '') {
 // Serialize whole jobs: two captures in a row must not race on git.
 let chain = Promise.resolve();
 
+const isUnprocessed = (f) => {
+  try {
+    return /status:\s*unprocessed/.test(fs.readFileSync(path.join(inbox, f), 'utf8'));
+  } catch {
+    return true; // missing capture = not ingested
+  }
+};
+
 // Also pick up any raw captures the extension committed via the GitHub fallback.
 function scanUnprocessed() {
-  return fs
-    .readdirSync(inbox)
-    .filter((f) => f.endsWith('.md'))
-    .filter((f) => /status:\s*unprocessed/.test(fs.readFileSync(path.join(inbox, f), 'utf8')));
+  return fs.readdirSync(inbox).filter((f) => f.endsWith('.md')).filter(isUnprocessed);
+}
+
+// Ingest whatever the inbox still holds — shared by a capture POST and the boot scan.
+async function ingestPending(extraInstructions = '') {
+  const pending = scanUnprocessed();
+  ui?.queue(pending);
+  if (!model || !pending.length) {
+    ui?.queue([]);
+    return;
+  }
+  try {
+    await ingest(pending, extraInstructions);
+  } catch (e) {
+    log(`${red('✗ ingest failed')} ${e.message}`);
+  } finally {
+    ui?.queue([]);
+  }
 }
 
 async function processCapture(item) {
@@ -337,19 +370,7 @@ async function processCapture(item) {
     log(`${yellow('! pull skipped')} ${(e.stderr || e.message).split('\n')[0]}`);
   }
   commitPush(`capture: ${item.title.replace(/"/g, '')}`);
-  const pending = scanUnprocessed();
-  ui?.queue(pending);
-  if (!model || !pending.length) {
-    ui?.queue([]);
-    return;
-  }
-  try {
-    await ingest(pending, item.extraInstructions || '');
-  } catch (e) {
-    log(`${red('✗ ingest failed')} ${e.message}`);
-  } finally {
-    ui?.queue([]);
-  }
+  await ingestPending(item.extraInstructions || '');
 }
 
 http
@@ -421,12 +442,28 @@ http
       res.end();
     }
   })
-  .listen(port, '127.0.0.1', () =>
+  .listen(port, '127.0.0.1', () => {
     log(
       `${bold(green('● companion'))} ${cyan(`:${port}`)} → ${bold(wikiDir)}\n` +
         `  inbox: ${inboxDir}   model: ${model ? cyan(model) : yellow('none')}`
-    )
-  )
+    );
+    // Self-heal after a failed or interrupted run: a restart picks up leftovers.
+    // On the chain so it cannot race a capture POST arriving right after boot.
+    chain = chain
+      .then(async () => {
+        try {
+          gitNet('pull', '--ff-only', 'origin', branch);
+          log(`${green('✓ pulled')} ${dim(`origin/${branch}`)}`);
+        } catch (e) {
+          log(`${yellow('! pull skipped')} ${(e.stderr || e.message).split('\n')[0]}`);
+        }
+        const leftover = scanUnprocessed();
+        if (!leftover.length) return;
+        log(`${cyan('↻ startup scan:')} ${leftover.length} leftover capture(s)`);
+        if (model) await ingestPending();
+      })
+      .catch((e) => log(`${red('✗ startup scan failed')} ${e.message}`));
+  })
   .on('error', (e) => {
     if (e.code === 'EADDRINUSE') {
       console.error(`${red('✗ port')} ${port} ${red('is already in use — another companion is running')}\n` +

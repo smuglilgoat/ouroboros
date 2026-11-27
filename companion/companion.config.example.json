@@ -1,6 +1,7 @@
 {
   "wikiDir": "/path/to/wiki-clone",
   "model": "opencode-go/glm-5.3",
+  "agent": "Builder",
   "port": 7781,
   "branch": "main",
   "rulesFile": "AGENTS.md",
